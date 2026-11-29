@@ -2,6 +2,7 @@ package quic
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"github.com/eddiexyang/quic-go/internal/monotime"
 	"github.com/eddiexyang/quic-go/internal/protocol"
@@ -21,6 +22,16 @@ type streamFlowController struct {
 	connection *connectionFlowController
 
 	receivedFinalOffset bool
+
+	minWindowSize  protocol.ByteCount
+	pendingBudget  *StreamReceiveBudget
+	budget         *StreamReceiveBudget
+	inBudget       bool
+	exempt         bool
+	budgetHeld     protocol.ByteCount
+	atomicHeld     atomic.Int64
+	lastReadNano   atomic.Int64
+	stalledCharged atomic.Int64
 }
 
 // newStreamFlowController gets a new flow controller for a stream.
@@ -34,9 +45,10 @@ func newStreamFlowController(
 	logger utils.Logger,
 ) *streamFlowController {
 	return &streamFlowController{
-		streamID:   streamID,
-		connection: cfc,
-		sendWindow: initialSendWindow,
+		streamID:      streamID,
+		connection:    cfc,
+		sendWindow:    initialSendWindow,
+		minWindowSize: receiveWindow,
 		receiveFlowController: receiveFlowController{
 			rttStats:             rttStats,
 			receiveWindow:        receiveWindow,
@@ -45,6 +57,79 @@ func newStreamFlowController(
 			logger:               logger,
 		},
 	}
+}
+
+func (c *streamFlowController) attachReceiveBudget(b *StreamReceiveBudget) {
+	if b == nil || c.streamID == 0 {
+		return
+	}
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.exempt || c.inBudget || c.receivedFinalOffset {
+		return
+	}
+	c.budget = b
+	c.inBudget = true
+	c.lastReadNano.Store(int64(monotime.Now()))
+	c.stalledCharged.Store(0)
+	c.setBudgetHeldLocked(c.receiveWindow - c.bytesRead)
+	b.register(c)
+}
+
+func (c *streamFlowController) SetExempt(exempt bool) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.exempt == exempt {
+		return
+	}
+	c.exempt = exempt
+	if exempt && c.inBudget {
+		c.releaseBudgetLocked()
+	}
+}
+
+func (c *streamFlowController) ReleaseBudget() {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.releaseBudgetLocked()
+}
+
+func (c *streamFlowController) setBudgetHeldLocked(want protocol.ByteCount) {
+	if !c.inBudget || c.budget == nil {
+		return
+	}
+	if want < 0 {
+		want = 0
+	}
+	delta := int64(want) - int64(c.budgetHeld)
+	if delta != 0 {
+		c.budget.committed.Add(delta)
+		c.budgetHeld = want
+		c.atomicHeld.Store(int64(want))
+	}
+}
+
+func (c *streamFlowController) releaseBudgetLocked() {
+	if !c.inBudget || c.budget == nil {
+		return
+	}
+	b := c.budget
+	stalledPrev := c.stalledCharged.Swap(0)
+	c.setBudgetHeldLocked(0)
+	c.atomicHeld.Store(0)
+	c.inBudget = false
+	b.unregister(c, stalledPrev)
+}
+
+func (c *streamFlowController) sampleIdleAtomic(now monotime.Time) (consuming bool, stalled int64) {
+	last := monotime.Time(c.lastReadNano.Load())
+	held := max(int64(0), c.atomicHeld.Load())
+	if !last.IsZero() && now.Sub(last) < streamBudgetIdle {
+		c.stalledCharged.Store(0)
+		return true, 0
+	}
+	c.stalledCharged.Store(held)
+	return false, held
 }
 
 // UpdateHighestReceived updates the highestReceived value, if the offset is higher.
@@ -71,6 +156,11 @@ func (c *streamFlowController) UpdateHighestReceived(offset protocol.ByteCount, 
 		c.receivedFinalOffset = true
 	}
 	if offset == c.highestReceived {
+		if final {
+			c.mutex.Lock()
+			c.setBudgetHeldLocked(c.highestReceived - c.bytesRead)
+			c.mutex.Unlock()
+		}
 		return nil
 	}
 	// A higher offset was received before. This can happen due to reordering.
@@ -97,13 +187,39 @@ func (c *streamFlowController) UpdateHighestReceived(offset protocol.ByteCount, 
 			ErrorMessage: fmt.Sprintf("received %d bytes on stream %d, allowed %d bytes", offset, c.streamID, c.receiveWindow),
 		}
 	}
+	if final {
+		c.mutex.Lock()
+		c.setBudgetHeldLocked(c.highestReceived - c.bytesRead)
+		c.mutex.Unlock()
+	}
 	return c.connection.IncrementHighestReceived(increment, now)
 }
 
 func (c *streamFlowController) AddBytesRead(n protocol.ByteCount) (hasStreamWindowUpdate, hasConnWindowUpdate bool) {
 	c.mutex.Lock()
+	now := monotime.Now()
 	c.addBytesRead(n)
-	hasStreamWindowUpdate = c.shouldQueueWindowUpdate()
+	if c.inBudget && c.budget != nil {
+		c.lastReadNano.Store(int64(now))
+		if prev := c.stalledCharged.Swap(0); prev > 0 {
+			c.budget.stalledBytes.Add(-prev)
+			c.budget.consumingStreams.Add(1)
+		}
+		if c.receivedFinalOffset {
+			c.setBudgetHeldLocked(c.highestReceived - c.bytesRead)
+		} else {
+			c.setBudgetHeldLocked(c.receiveWindow - c.bytesRead)
+		}
+		effWin := min(
+			c.receiveWindowSize,
+			c.budget.targetWindow(c.minWindowSize, c.maxReceiveWindowSize, c.bytesRead, c.budgetHeld, now),
+		)
+		bytesRemaining := c.receiveWindow - c.bytesRead
+		hasStreamWindowUpdate = !c.receivedFinalOffset &&
+			bytesRemaining <= protocol.ByteCount(float64(effWin)*(1-protocol.WindowUpdateThreshold))
+	} else {
+		hasStreamWindowUpdate = c.shouldQueueWindowUpdate()
+	}
 	c.mutex.Unlock()
 	hasConnWindowUpdate = c.connection.AddBytesRead(n)
 	return
@@ -113,6 +229,7 @@ func (c *streamFlowController) Abandon() {
 	c.mutex.Lock()
 	unread := c.highestReceived - c.bytesRead
 	c.bytesRead = c.highestReceived
+	c.releaseBudgetLocked()
 	c.mutex.Unlock()
 	if unread > 0 {
 		c.connection.AddBytesRead(unread)
@@ -184,6 +301,29 @@ func (c *streamFlowController) GetWindowUpdate(now monotime.Time) protocol.ByteC
 	defer c.mutex.Unlock()
 
 	oldWindowSize := c.receiveWindowSize
+	if c.inBudget && c.budget != nil {
+		c.maybeAdjustWindowSize(now)
+		capWin := c.budget.targetWindow(c.minWindowSize, c.maxReceiveWindowSize, c.bytesRead, c.budgetHeld, now)
+		effSize := min(c.receiveWindowSize, capWin)
+		bytesRemaining := c.receiveWindow - c.bytesRead
+		if bytesRemaining > protocol.ByteCount(float64(effSize)*(1-protocol.WindowUpdateThreshold)) {
+			return 0
+		}
+		newWin := c.bytesRead + effSize
+		if newWin <= c.receiveWindow {
+			return 0
+		}
+		c.receiveWindow = newWin
+		c.setBudgetHeldLocked(c.receiveWindow - c.bytesRead)
+		if effSize > oldWindowSize {
+			c.connection.EnsureMinimumWindowSize(
+				protocol.ByteCount(float64(effSize)*protocol.ConnectionFlowControlMultiplier),
+				now,
+			)
+		}
+		return newWin
+	}
+
 	offset := c.getWindowUpdate(now)
 	if c.receiveWindowSize > oldWindowSize { // auto-tuning enlarged the window size
 		c.logger.Debugf("Increasing receive flow control window for stream %d to %d", c.streamID, c.receiveWindowSize)

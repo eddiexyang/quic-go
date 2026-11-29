@@ -62,6 +62,11 @@ func newReceiveStream(
 	sender streamSender,
 	flowController *streamFlowController,
 ) *ReceiveStream {
+	if flowController != nil && flowController.pendingBudget != nil {
+		b := flowController.pendingBudget
+		flowController.pendingBudget = nil
+		flowController.attachReceiveBudget(b)
+	}
 	return &ReceiveStream{
 		streamID:       streamID,
 		sender:         sender,
@@ -123,6 +128,7 @@ func (s *ReceiveStream) Read(p []byte) (int, error) {
 	s.mutex.Unlock()
 
 	if completed {
+		s.flowController.ReleaseBudget()
 		s.sender.onStreamCompleted(s.streamID)
 	}
 	if queuedStreamWindowUpdate {
@@ -412,6 +418,15 @@ func (s *ReceiveStream) CancelRead(errorCode StreamErrorCode) {
 	}
 }
 
+func (s *ReceiveStream) releaseBuffersLocked() {
+	if s.currentFrameDone != nil {
+		s.currentFrameDone()
+		s.currentFrameDone = nil
+	}
+	s.currentFrame = nil
+	s.frameQueue.Clear()
+}
+
 func (s *ReceiveStream) cancelReadImpl(errorCode qerr.StreamErrorCode) (queuedNewControlFrame bool) {
 	if s.cancelledLocally { // duplicate call to CancelRead
 		return false
@@ -420,6 +435,8 @@ func (s *ReceiveStream) cancelReadImpl(errorCode qerr.StreamErrorCode) (queuedNe
 		return false
 	}
 	s.cancelledLocally = true
+	s.releaseBuffersLocked()
+	s.flowController.ReleaseBudget()
 	if s.errorRead || s.cancelledRemotely {
 		return false
 	}
@@ -448,19 +465,22 @@ func (s *ReceiveStream) handleStreamFrame(frame *wire.StreamFrame, now monotime.
 
 func (s *ReceiveStream) handleStreamFrameImpl(frame *wire.StreamFrame, now monotime.Time) error {
 	if s.closeForShutdownErr != nil {
+		frame.PutBack()
 		return nil
 	}
 	maxOffset := frame.Offset + frame.DataLen()
 	if err := s.flowController.UpdateHighestReceived(maxOffset, frame.Fin, now); err != nil {
+		frame.PutBack()
 		return err
 	}
 	if frame.Fin {
 		s.finalOffset = maxOffset
 	}
 	if s.cancelledLocally {
+		frame.PutBack()
 		return nil
 	}
-	if err := s.frameQueue.Push(frame.Data, frame.Offset, frame.PutBack); err != nil {
+	if err := s.frameQueue.PushCompact(frame.Data, frame.Offset, frame.PutBack, frame.Fin); err != nil {
 		return err
 	}
 	s.signalRead()
@@ -475,6 +495,7 @@ func (s *ReceiveStream) handleResetStreamFrame(frame *wire.ResetStreamFrame, now
 	s.mutex.Unlock()
 
 	if completed {
+		s.flowController.ReleaseBudget()
 		s.sender.onStreamCompleted(s.streamID)
 	}
 	if callback != nil {
@@ -499,6 +520,7 @@ func (s *ReceiveStream) handleResetStreamFrameImpl(frame *wire.ResetStreamFrame,
 	if s.readPos >= s.reliableSize {
 		// calling Abandon multiple times is a no-op
 		s.flowController.Abandon()
+		s.releaseBuffersLocked()
 	}
 	// ignore duplicate RESET_STREAM frames for this stream (after checking their final offset)
 	if s.cancelledRemotely {
@@ -539,10 +561,14 @@ func (s *ReceiveStream) getControlFrame(now monotime.Time) (_ ackhandler.Frame, 
 	}
 
 	s.queuedMaxStreamData = false
+	maxStreamData := s.flowController.GetWindowUpdate(now)
+	if maxStreamData == 0 {
+		return ackhandler.Frame{}, false, false
+	}
 	return ackhandler.Frame{
 		Frame: &wire.MaxStreamDataFrame{
 			StreamID:          s.streamID,
-			MaximumStreamData: s.flowController.GetWindowUpdate(now),
+			MaximumStreamData: maxStreamData,
 		},
 	}, true, false
 }
@@ -565,7 +591,9 @@ func (s *ReceiveStream) closeForShutdown(err error) {
 	s.mutex.Lock()
 	s.closeForShutdownErr = err
 	s.receiveFinalSizeCallback = nil
+	s.releaseBuffersLocked()
 	s.mutex.Unlock()
+	s.flowController.ReleaseBudget()
 	s.signalRead()
 }
 

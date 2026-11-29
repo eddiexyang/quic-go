@@ -108,6 +108,10 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 			f.Set(reflect.ValueOf(uint64(4321)))
 		case "MaxConnectionReceiveWindow":
 			f.Set(reflect.ValueOf(uint64(10)))
+		case "StreamReceiveWindowBudget":
+			f.Set(reflect.ValueOf(NewStreamReceiveBudget(2048)))
+		case "ReservedConnectionReceiveWindow":
+			f.Set(reflect.ValueOf(uint64(512)))
 		case "MaxIncomingStreams":
 			f.Set(reflect.ValueOf(int64(11)))
 		case "MaxIncomingUniStreams":

@@ -2,11 +2,40 @@ package quic
 
 import (
 	"errors"
+	"slices"
 	"sync"
 
 	"github.com/eddiexyang/quic-go/internal/protocol"
 	list "github.com/eddiexyang/quic-go/internal/utils/linkedlist"
 )
+
+const streamSlabSize = 4 << 10
+
+var streamSlabPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, streamSlabSize)
+		return &b
+	},
+}
+
+func allocCompactData(src []byte, allowTrailingCap bool) ([]byte, func()) {
+	if len(src) == 0 {
+		return nil, nil
+	}
+	if !allowTrailingCap || len(src) >= streamSlabSize {
+		return slices.Clone(src), nil
+	}
+	bufp := streamSlabPool.Get().(*[]byte)
+	b := (*bufp)[:len(src)]
+	copy(b, src)
+	var once sync.Once
+	return b, func() {
+		once.Do(func() {
+			*bufp = (*bufp)[:streamSlabSize]
+			streamSlabPool.Put(bufp)
+		})
+	}
+}
 
 // byteInterval is an interval from one ByteCount to the other
 type byteInterval struct {
@@ -26,9 +55,12 @@ type frameSorterEntry struct {
 }
 
 type frameSorter struct {
-	queue   map[protocol.ByteCount]frameSorterEntry
-	readPos protocol.ByteCount
-	gaps    *list.List[byteInterval]
+	queue      map[protocol.ByteCount]frameSorterEntry
+	readPos    protocol.ByteCount
+	gaps       *list.List[byteInterval]
+	tailStart  protocol.ByteCount
+	tailGapEnd protocol.ByteCount
+	hasTail    bool
 }
 
 var errDuplicateStreamData = errors.New("duplicate stream data")
@@ -43,7 +75,8 @@ func newFrameSorter() *frameSorter {
 }
 
 func (s *frameSorter) Push(data []byte, offset protocol.ByteCount, doneCb func()) error {
-	err := s.push(data, offset, doneCb)
+	s.hasTail = false
+	err := s.push(data, offset, doneCb, false, false)
 	if err == errDuplicateStreamData {
 		if doneCb != nil {
 			doneCb()
@@ -53,7 +86,59 @@ func (s *frameSorter) Push(data []byte, offset protocol.ByteCount, doneCb func()
 	return err
 }
 
-func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()) error {
+// PushCompact copies queued payload into compact pooled slabs (coalescing
+// contiguous in-order frames) and invokes doneCb before returning so caller
+// packet buffers are never retained while data waits to be read.
+func (s *frameSorter) PushCompact(data []byte, offset protocol.ByteCount, doneCb func(), fin bool) error {
+	if doneCb != nil {
+		defer doneCb()
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	if s.hasTail {
+		if tail, ok := s.queue[s.tailStart]; ok {
+			tailEnd := s.tailStart + protocol.ByteCount(len(tail.Data))
+			front := s.gaps.Front()
+			if front != nil && front.Value.Start == tailEnd && offset == tailEnd &&
+				offset+protocol.ByteCount(len(data)) <= front.Value.End &&
+				len(tail.Data)+len(data) <= cap(tail.Data) {
+				oldLen := len(tail.Data)
+				tail.Data = tail.Data[:oldLen+len(data)]
+				copy(tail.Data[oldLen:], data)
+				s.queue[s.tailStart] = tail
+				end := offset + protocol.ByteCount(len(data))
+				if end >= front.Value.End {
+					s.gaps.Remove(front)
+					s.hasTail = false
+				} else {
+					front.Value.Start = end
+				}
+				return nil
+			}
+		} else {
+			s.hasTail = false
+		}
+	}
+	err := s.push(data, offset, nil, true, fin)
+	if err == errDuplicateStreamData {
+		return nil
+	}
+	return err
+}
+
+// Clear releases all queued frame buffers immediately.
+func (s *frameSorter) Clear() {
+	for k, entry := range s.queue {
+		delete(s.queue, k)
+		if entry.DoneCb != nil {
+			entry.DoneCb()
+		}
+	}
+	s.hasTail = false
+}
+
+func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func(), compact bool, fin bool) error {
 	if len(data) == 0 {
 		return errDuplicateStreamData
 	}
@@ -173,6 +258,35 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 		return errors.New("too many gaps in received data")
 	}
 
+	if compact {
+		if s.hasTail {
+			if tail, ok := s.queue[s.tailStart]; ok &&
+				s.tailStart+protocol.ByteCount(len(tail.Data)) == start &&
+				end <= s.tailGapEnd &&
+				len(tail.Data)+len(data) <= cap(tail.Data) {
+				oldLen := len(tail.Data)
+				tail.Data = tail.Data[:oldLen+len(data)]
+				copy(tail.Data[oldLen:], data)
+				s.queue[s.tailStart] = tail
+				if fin || end >= s.tailGapEnd || len(tail.Data) == cap(tail.Data) {
+					s.hasTail = false
+				}
+				return nil
+			}
+		}
+		canGrow := !fin && startGapEqualsEndGap && end < endGapEnd && len(data) < streamSlabSize
+		copied, slabDone := allocCompactData(data, canGrow)
+		s.queue[start] = frameSorterEntry{Data: copied, DoneCb: slabDone}
+		if canGrow && cap(copied) > len(copied) {
+			s.tailStart = start
+			s.tailGapEnd = endGapEnd
+			s.hasTail = true
+		} else {
+			s.hasTail = false
+		}
+		return nil
+	}
+
 	s.queue[start] = frameSorterEntry{Data: data, DoneCb: doneCb}
 	return nil
 }
@@ -208,6 +322,9 @@ func (s *frameSorter) deleteConsecutive(pos protocol.ByteCount) {
 		if !ok {
 			break
 		}
+		if s.hasTail && pos == s.tailStart {
+			s.hasTail = false
+		}
 		oldEntryLen := protocol.ByteCount(len(oldEntry.Data))
 		delete(s.queue, pos)
 		if oldEntry.DoneCb != nil {
@@ -221,6 +338,9 @@ func (s *frameSorter) Pop() (protocol.ByteCount, []byte, func()) {
 	entry, ok := s.queue[s.readPos]
 	if !ok {
 		return s.readPos, nil, nil
+	}
+	if s.hasTail && s.readPos == s.tailStart {
+		s.hasTail = false
 	}
 	delete(s.queue, s.readPos)
 	offset := s.readPos

@@ -23,6 +23,7 @@ type queueEntry struct {
 
 type sendQueue struct {
 	queue       chan queueEntry
+	capacity    int
 	closeCalled chan struct{} // runStopped when Close() is called
 	runStopped  chan struct{} // runStopped when the run loop returns
 	available   chan struct{}
@@ -31,15 +32,26 @@ type sendQueue struct {
 
 var _ sender = &sendQueue{}
 
-const sendQueueCapacity = 8
+const (
+	sendQueueCapacity      = 8
+	sendQueueCapacityNoGSO = 64
+)
 
 func newSendQueue(conn sendConn) sender {
+	return newSendQueueWithCapacity(conn, sendQueueCapacity)
+}
+
+func newSendQueueWithCapacity(conn sendConn, capacity int) sender {
+	if capacity <= 0 {
+		capacity = sendQueueCapacity
+	}
 	return &sendQueue{
 		conn:        conn,
+		capacity:    capacity,
 		runStopped:  make(chan struct{}),
 		closeCalled: make(chan struct{}),
 		available:   make(chan struct{}, 1),
-		queue:       make(chan queueEntry, sendQueueCapacity),
+		queue:       make(chan queueEntry, capacity),
 	}
 }
 
@@ -50,7 +62,7 @@ func (h *sendQueue) Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN) {
 	select {
 	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn}:
 		// clear available channel if we've reached capacity
-		if len(h.queue) == sendQueueCapacity {
+		if len(h.queue) == h.capacity {
 			select {
 			case <-h.available:
 			default:
@@ -67,7 +79,7 @@ func (h *sendQueue) SendProbe(p *packetBuffer, addr net.Addr, info packetInfo) {
 }
 
 func (h *sendQueue) WouldBlock() bool {
-	return len(h.queue) == sendQueueCapacity
+	return len(h.queue) == h.capacity
 }
 
 func (h *sendQueue) Available() <-chan struct{} {

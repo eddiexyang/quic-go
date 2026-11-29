@@ -216,21 +216,20 @@ func TestStreamWindowUpdate(t *testing.T) {
 		utils.DefaultLogger,
 	)
 	require.Zero(t, fc.GetWindowUpdate(monotime.Now()))
-	hasStreamWindowUpdate, _ := fc.AddBytesRead(24)
+	hasStreamWindowUpdate, _ := fc.AddBytesRead(11)
 	require.False(t, hasStreamWindowUpdate)
 	require.Zero(t, fc.GetWindowUpdate(monotime.Now()))
-	// the window is updated when it's 25% filled
-	hasStreamWindowUpdate, _ = fc.AddBytesRead(1)
+	// the window is updated when WindowUpdateThreshold (12.5%) is consumed
+	hasStreamWindowUpdate, _ = fc.AddBytesRead(2)
 	require.True(t, hasStreamWindowUpdate)
-	require.Equal(t, protocol.ByteCount(125), fc.GetWindowUpdate(monotime.Now()))
+	require.Equal(t, protocol.ByteCount(113), fc.GetWindowUpdate(monotime.Now()))
 
-	hasStreamWindowUpdate, _ = fc.AddBytesRead(24)
+	hasStreamWindowUpdate, _ = fc.AddBytesRead(11)
 	require.False(t, hasStreamWindowUpdate)
 	require.Zero(t, fc.GetWindowUpdate(monotime.Now()))
-	// the window is updated when it's 25% filled
-	hasStreamWindowUpdate, _ = fc.AddBytesRead(1)
+	hasStreamWindowUpdate, _ = fc.AddBytesRead(2)
 	require.True(t, hasStreamWindowUpdate)
-	require.Equal(t, protocol.ByteCount(150), fc.GetWindowUpdate(monotime.Now()))
+	require.Equal(t, protocol.ByteCount(126), fc.GetWindowUpdate(monotime.Now()))
 
 	// Receive the final offset.
 	// We don't need to send any more flow control updates.

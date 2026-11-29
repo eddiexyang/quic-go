@@ -220,6 +220,8 @@ type Conn struct {
 
 	datagramQueue *datagramQueue
 
+	streamReceiveBudget *StreamReceiveBudget
+
 	connStateMutex sync.Mutex
 	connState      ConnectionState
 
@@ -513,7 +515,11 @@ func (c *Conn) preSetup() {
 	c.largestRcvdAppData = protocol.InvalidPacketNumber
 	c.initialStream = newInitialCryptoStream(c.perspective == protocol.PerspectiveClient)
 	c.handshakeStream = newCryptoStream()
-	c.sendQueue = newSendQueue(c.conn)
+	if c.conn.capabilities().GSO {
+		c.sendQueue = newSendQueueWithCapacity(c.conn, sendQueueCapacity)
+	} else {
+		c.sendQueue = newSendQueueWithCapacity(c.conn, sendQueueCapacityNoGSO)
+	}
 	c.retransmissionQueue = newRetransmissionQueue()
 	c.frameParser = *wire.NewFrameParser(
 		c.config.EnableDatagrams,
@@ -533,6 +539,13 @@ func (c *Conn) preSetup() {
 		c.rttStats,
 		c.logger,
 	)
+	c.streamReceiveBudget = c.config.StreamReceiveWindowBudget
+	if c.streamReceiveBudget == nil && c.config.ReservedConnectionReceiveWindow > 0 &&
+		c.config.MaxConnectionReceiveWindow > c.config.ReservedConnectionReceiveWindow {
+		c.streamReceiveBudget = NewStreamReceiveBudget(
+			c.config.MaxConnectionReceiveWindow - c.config.ReservedConnectionReceiveWindow,
+		)
+	}
 	c.earlyConnReadyChan = make(chan struct{})
 	c.streamsMap = newStreamsMap(
 		c.ctx,
@@ -921,7 +934,11 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 	c.mtuDiscoverer.Reset(now, initialPacketSize, maxPacketSize)
 	c.conn = newSendConn(tr.conn, c.conn.RemoteAddr(), packetInfo{}, utils.DefaultLogger) // TODO: find a better way
 	c.sendQueue.Close()
-	c.sendQueue = newSendQueue(c.conn)
+	if c.conn.capabilities().GSO {
+		c.sendQueue = newSendQueueWithCapacity(c.conn, sendQueueCapacity)
+	} else {
+		c.sendQueue = newSendQueueWithCapacity(c.conn, sendQueueCapacityNoGSO)
+	}
 	go func() {
 		if err := c.sendQueue.Run(); err != nil {
 			c.destroyImpl(err)
@@ -2938,7 +2955,7 @@ func (c *Conn) newFlowController(id protocol.StreamID) *streamFlowController {
 			initialSendWindow = c.peerParams.InitialMaxStreamDataBidiLocal
 		}
 	}
-	return newStreamFlowController(
+	fc := newStreamFlowController(
 		id,
 		c.connFlowController,
 		protocol.ByteCount(c.config.InitialStreamReceiveWindow),
@@ -2947,6 +2964,10 @@ func (c *Conn) newFlowController(id protocol.StreamID) *streamFlowController {
 		c.rttStats,
 		c.logger,
 	)
+	if id != 0 && c.streamReceiveBudget != nil {
+		fc.pendingBudget = c.streamReceiveBudget
+	}
+	return fc
 }
 
 // scheduleSending signals that we have data for sending

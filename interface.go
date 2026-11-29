@@ -149,6 +149,13 @@ type Config struct {
 	// To avoid deadlocks, it is not valid to call other functions on the connection or on streams
 	// in this callback.
 	AllowConnectionWindowIncrease func(conn *Conn, delta uint64) bool
+	// StreamReceiveWindowBudget optionally shares a dynamic receive-window cap
+	// across non-exempt streams on all connections using this Config.
+	StreamReceiveWindowBudget *StreamReceiveBudget
+	// ReservedConnectionReceiveWindow reserves bytes of MaxConnectionReceiveWindow
+	// per connection for high-priority control/packet streams (Stream 0 and urgency <= 1)
+	// when StreamReceiveWindowBudget is nil.
+	ReservedConnectionReceiveWindow uint64
 	// MaxIncomingStreams is the maximum number of concurrent bidirectional streams that a peer is allowed to open.
 	// If not set, it will default to 100.
 	// If set to a negative value, it doesn't allow any bidirectional streams.

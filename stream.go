@@ -116,6 +116,9 @@ func (s *Stream) StreamID() StreamID {
 // See [SendStream.SetPriority] for details.
 func (s *Stream) SetPriority(urgency int8, incremental bool) {
 	s.sendStr.SetPriority(urgency, incremental)
+	if s.receiveStr != nil && s.receiveStr.flowController != nil {
+		s.receiveStr.flowController.SetExempt(urgency <= 1 || s.StreamID() == 0)
+	}
 }
 
 // Read reads data from the stream.
